@@ -267,3 +267,247 @@ initialization completes, it restricts the @code{bpf()} system call to
 signed loaders, applies signed live patches (@dfn{upatches}) to a running
 system, and produces TPM-signed evidence of the system's state.")
     (license license:bsd-2)))
+
+;;; target プロファイル。initrd に入れる静的バイナリ一式
+;;; （bin/shirudo は static PIE、bin/shirudo-gen-initrd ほか）。
+;;;
+;;; 方針（2026-12-01 設計、メモは guix-shirudo/target-profile-design.md）:
+;;;   上流は target-deps として OpenSSL / libcurl / tpm2-tss を
+;;;   ソースから静的ビルドするが、公式の逃げ道 TARGET_DEPS_PREBUILT=1
+;;;   を使うと、その段を丸ごと飛ばして「1つの libdir に静的
+;;;   アーカイブが揃い、pkg-config で libcurl / libssl / libcrypto が
+;;;   引ける」状態だけを要求される。Guix 側はこの契約に乗る。
+;;;
+;;;   部品は棚卸し済み（2026-12-01、laptop の store で実測）:
+;;;   openssl "static"（3.5.9、libssl.a + libcrypto.a）、
+;;;   tpm2-tss-4（必要な .a 5本）、elfutils（libelf.a）、
+;;;   zlib "static"（libz.a）、zstd "static"（libzstd.a）、
+;;;   luajit（libluajit-5.1.a）は既存パッケージから揃い、
+;;;   libcurl.a だけ curl-static-openssl（shirudo-deps）で作る。
+;;;
+;;;   stage-target-deps フェーズが inputs から .a を集めて
+;;;   ビルドディレクトリ内に libdir を作り、環境変数
+;;;   SHIRUDO_TARGET_STATIC_LIBDIR / SHIRUDO_TARGET_PKG_CONFIG_PATH
+;;;   で上流 Makefile に渡す（Makefile 側は ?=? なので環境変数が
+;;;   効く。TARGET_DEPS_PREBUILT は make フラグで渡す）。
+;;;
+;;; 状態: 2026-12-01、laptop の Guix（c9d72ff）でビルド成功
+;;; （/gnu/store/v4407snmjlma8lcs9z1jp1y0gj8k8kya-shirudo-target-
+;;; 0.0.0-dev-0.1e81ff5）。bin/shirudo は上流の検査条件を全部満たす
+;;; static PIE（Type DYN、FLAGS_1 PIE、NEEDED／RPATH／RUNPATH
+;;; なし、INTERP なし）で、shirudo-gen-initrd --help も動作。
+;;; shirudo --help は laptop の memlock 上限（8192 KiB）に当たって
+;;; hardening 段で止まるが、これは operator で既知の環境側の話
+;;; （pam で memlock unlimited にすれば通る）。
+
+(define-public shirudo-target
+  (package/inherit shirudo
+    (name "shirudo-target")
+    (arguments
+     (substitute-keyword-arguments (package-arguments shirudo)
+       ((#:make-flags flags #~'())
+        #~(append #$flags
+                  ;; 上流の target-deps（依存の自前ソースビルド）を
+                  ;; 止める。依存は stage-target-deps が用意する。
+                  (list "TARGET_DEPS_PREBUILT=1"
+                        ;; systemd ユニット／udev ルール／dracut
+                        ;; モジュールの install 先は既定で /usr/lib
+                        ;; 配下の絶対パス（上流 Makefile のコメント
+                        ;; 曰く「packagers override」前提）で、
+                        ;; サンドボックスでは書けない。3つとも
+                        ;; ストア側へ逃がす（Guix では systemd も
+                        ;; dracut も使わないので置き場所は名目）。
+                        ;; 2026-12-01、install の最終段で順に確認。
+                        (string-append "systemdunitdir=" #$output
+                                       "/lib/systemd/system")
+                        (string-append "udevrulesdir=" #$output
+                                       "/lib/udev/rules.d")
+                        (string-append "dracutmodulesdir=" #$output
+                                       "/lib/dracut/modules.d"))))
+       ((#:phases phases)
+        #~(modify-phases #$phases
+            (add-before 'build 'stage-target-deps
+              (lambda* (#:key inputs #:allow-other-keys)
+                (let ((libdir "target-deps/lib"))
+                  (mkdir-p libdir)
+                  ;; 上流 Makefile.config の target 検査が要求する
+                  ;; 静的アーカイブを、inputs から1つの libdir へ集める。
+                  (for-each
+                   (lambda (archive)
+                     (copy-file (search-input-file inputs archive)
+                                (string-append libdir "/"
+                                               (basename archive))))
+                   '("lib/libssl.a" "lib/libcrypto.a" "lib/libcurl.a"
+                     "lib/libtss2-esys.a" "lib/libtss2-tctildr.a"
+                     "lib/libtss2-tcti-device.a" "lib/libtss2-sys.a"
+                     "lib/libtss2-mu.a" "lib/libelf.a" "lib/libz.a"
+                     "lib/libzstd.a" "lib/libluajit-5.1.a"))
+                  (setenv "SHIRUDO_TARGET_STATIC_LIBDIR"
+                          (string-append (getcwd) "/" libdir))
+                  ;; --- static PIE リンク専用の gcc ラッパー ---
+                  ;; Guix の gcc は *lib spec に「!static なら glibc
+                  ;; の lib へ -rpath= を付ける」が焼き込まれていて、
+                  ;; -static-pie は static 扱いにならないため、static
+                  ;; PIE のリンクにも RUNPATH が残り、上流の
+                  ;; check-static-target.sh（RUNPATH 禁止）に弾か
+                  ;; れる。ld-wrapper 側の rpath（-l で見つけた .so
+                  ;; の置き場所を全部足す）も混ざることがある
+                  ;; （2026-12-01、gcc -dumpspecs と ld-wrapper の
+                  ;; ソース・デバッグ出力で特定。DISABLE_RPATH では
+                  ;; spec の分が消えない）。
+                  ;;
+                  ;; 対策: 引数に -static-pie を含むときだけ、
+                  ;; ①-rpath= を除いた spec（gcc -dumpspecs の写し
+                  ;; からトークン単位で除去）を --specs で読み、
+                  ;; ②-B で本物の binutils ld を直接使わせる
+                  ;; （ld-wrapper を経由しない）gcc ラッパーを作り、
+                  ;; PATH の先頭に置く。動的リンク（build 中の補助
+                  ;; ツール gen-vmlinux-h 等）は素の gcc のまま
+                  ;; なので、RUNPATH 前提の実行時解決は壊れない。
+                  (let* ((bindir "target-deps/bin")
+                         (ldbin "target-deps/ldbin")
+                         (specs "target-deps/norpath.specs")
+                         (real-gcc (which "gcc"))
+                         ;; bin/ld は ld-wrapper のものが先に見つ
+                         ;; かってしまうので、binutils の入力から
+                         ;; 直接たどる。
+                         (real-ld (string-append
+                                   (assoc-ref inputs "binutils")
+                                   "/bin/ld"))
+                         (wrapper (string-append bindir "/gcc")))
+                    (mkdir-p bindir)
+                    (mkdir-p ldbin)
+                    (symlink real-ld (string-append ldbin "/ld"))
+                    ;; spec の写しから -rpath= を除去（空白区切り
+                    ;; のトークンごとに、-rpath= 以降を切り落とす。
+                    ;; spec の構文は空白の増減に寛容）。
+                    (let ((tmp "target-deps/dumpspecs.tmp"))
+                      (with-output-to-file tmp
+                        (lambda ()
+                          (system* real-gcc "-dumpspecs")))
+                      (call-with-output-file specs
+                        (lambda (port)
+                          (display
+                           (string-join
+                            (filter
+                             (lambda (token) token)
+                             (map
+                              (lambda (token)
+                                ;; -rpath= はトークンの途中にも
+                                ;; 現れる（例: "%{!static:-rpath=/…"）。
+                                ;; そこから後ろを切り落とし、空に
+                                ;; なったらトークンごと落とす。
+                                (let ((index (string-contains
+                                              token "-rpath=")))
+                                  (if index
+                                      (let ((head (string-take
+                                                   token index)))
+                                        (and (not (string-null? head))
+                                             head))
+                                      token)))
+                              (string-split
+                               (call-with-input-file tmp
+                                 (@ (ice-9 textual-ports)
+                                    get-string-all))
+                               #\space)))
+                            " ")
+                           port)))
+                      (delete-file tmp))
+                    (call-with-output-file wrapper
+                      (lambda (port)
+                        (display
+                         (string-append
+                          "#!" (which "bash") "
+case \" $* \" in
+  *\" -static-pie \"*)
+    exec " real-gcc " --specs=" (getcwd) "/" specs
+                          " -B" (getcwd) "/" ldbin "/ \"$@\" ;;
+  *)
+    exec " real-gcc " \"$@\" ;;
+esac
+")
+                         port)))
+                    (chmod wrapper #o755)
+                    (setenv "PATH"
+                            (string-append (getcwd) "/" bindir ":"
+                                           (getenv "PATH"))))
+                  ;; TLS 関係の .pc は、libdir を段取り先へ差し替えた
+                  ;; 写しを target-deps/lib/pkgconfig に置き、パスの
+                  ;; 先頭に据える。Guix の openssl は .a が "static"
+                  ;; 出力、.pc が本体出力に分かれていて、.pc の
+                  ;; libdir には .so しか無いため、上流の「libdir に
+                  ;; .a があるか」探査と静的リンク探査が落ちる
+                  ;; （2026-12-01、laptop のビルドログで確認）。
+                  (let ((staged-pc (string-append libdir "/pkgconfig")))
+                    (mkdir-p staged-pc)
+                    (for-each
+                     (lambda (pc)
+                       (let* ((src (search-input-file inputs pc))
+                              (pkg-root (dirname
+                                         (dirname
+                                          (dirname src))))
+                              (content (call-with-input-file src
+                                         (@ (ice-9 textual-ports)
+                                            get-string-all))))
+                         (call-with-output-file
+                             (string-append staged-pc "/"
+                                            (basename pc))
+                           (lambda (port)
+                             (display ((@ (ice-9 string-fun)
+                                          string-replace-substring)
+                                       content pkg-root
+                                       (string-append (getcwd) "/"
+                                                      "target-deps"))
+                                      port)))))
+                     '("lib/pkgconfig/libcurl.pc"
+                       "lib/pkgconfig/libssl.pc"
+                       "lib/pkgconfig/libcrypto.pc"
+                       "lib/pkgconfig/openssl.pc")))
+                  ;; pkg-config の契約: target の探査は
+                  ;; SHIRUDO_TARGET_PKG_CONFIG_PATH だけで .pc を引く
+                  ;; （Makefile.config の profile-pkg-config）。
+                  ;; 必要な .pc は libcurl / libssl / libcrypto /
+                  ;; tss2-esys / luajit / libelf / zlib / openssl。
+                  ;; openssl は libcurl.pc の Requires（zlib,openssl）
+                  ;; のために要る。luajit・libelf・zlib の入れ忘れで
+                  ;; target-config の探査が落ちた（2026-12-01、
+                  ;; laptop のビルドログと pkg-config 実測で確認）。
+                  (setenv "SHIRUDO_TARGET_PKG_CONFIG_PATH"
+                          (string-join
+                           (cons (string-append (getcwd) "/"
+                                                libdir "/pkgconfig")
+                                 (map (lambda (pc)
+                                        (dirname (search-input-file
+                                                  inputs pc)))
+                                      '("lib/pkgconfig/tss2-esys.pc"
+                                        "lib/pkgconfig/luajit.pc"
+                                        "lib/pkgconfig/libelf.pc"
+                                        "lib/pkgconfig/zlib.pc")))
+                           ":")))))
+            (replace 'install
+              (lambda* (#:key make-flags #:allow-other-keys)
+                ;; install-target は bin/shirudo（static PIE）と
+                ;; shirudo-gen-initrd、systemd ユニット群を入れる。
+                ;; ユニット群は Guix では使わないが、store に入る
+                ;; 分には無害なのでそのまま入れる。
+                (apply invoke "make" "install-target" make-flags)))))))
+    (inputs
+     ;; operator の入力を土台に、curl を静的 OpenSSL 変種へ差し替え、
+     ;; 静的アーカイブ取り出し用に zlib / zstd の "static" 出力を足す。
+     (append (modify-inputs (package-inputs shirudo)
+               (replace "curl" curl-static-openssl)
+               ;; libelf.a も非 PIC では -static-pie にリンク
+               ;; できないため PIC 変種（shirudo-deps）へ差し替え。
+               (replace "elfutils" elfutils-static-pic)
+               ;; libluajit-5.1.a も同様に PIC 変種へ差し替え。
+               (replace "luajit" luajit-static-pic))
+             ;; zlib は非 PIC の libz.a では -static-pie にリンク
+             ;; できないため、PIC 変種（shirudo-deps）の static 出力。
+             (list (list "zlib" zlib-static-pic "static")
+                   (list "zstd" zstd "static"))))
+    (synopsis "BPF-based security platform for Linux (target profile)")
+    (description
+     "Shirudo is a BPF-based security platform for Linux.  This package
+provides the target profile: a statically linked @code{shirudo} binary
+(static PIE) and @code{shirudo-gen-initrd}, meant to run inside the
+initrd of a protected machine.")))
