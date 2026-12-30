@@ -1,11 +1,3 @@
-;;; howdy.scm --- Howdy (face authentication) packages for Guix
-;;;
-;;; Draft packaging of boltgolt/howdy 3.0.2, which is not in Guix or
-;;; nonguix yet.  Contains three packages:
-;;;   inih             -- tiny INI parser library (C/C++), needed by pam_howdy
-;;;   howdy-dlib-data  -- the three dlib model files howdy compares against
-;;;   howdy            -- the PAM module (C++) and the Python CLI/recognizer
-
 (define-module (howdy)
   #:use-module (guix packages)
   #:use-module (guix download)
@@ -24,10 +16,6 @@
   #:use-module (gnu packages python)
   #:use-module (gnu packages python-xyz)
   #:use-module (gnu packages xorg))
-
-;;; ---------------------------------------------------------------------------
-;;; inih
-;;; ---------------------------------------------------------------------------
 
 (define-public inih
   (package
@@ -51,10 +39,6 @@
      "inih is a tiny, single-file INI file parser written in C, with a
 C++ wrapper (INIReader) used by Howdy's PAM module.")
     (license license:bsd-3)))
-
-;;; ---------------------------------------------------------------------------
-;;; howdy-dlib-data
-;;; ---------------------------------------------------------------------------
 
 (define (dlib-model-file file-name hash)
   (origin
@@ -83,10 +67,7 @@ C++ wrapper (INIReader) used by Howdy's PAM module.")
              (let ((out (string-append (assoc-ref outputs "out")
                                        "/share/dlib-data")))
                (mkdir-p out)
-               ;; The package source (the resnet model) is a lone .bz2
-               ;; file, which the unpack phase has already decompressed
-               ;; into the build directory as a plain .dat file.  The
-               ;; other two models arrive as labelled .bz2 inputs.
+
                (copy-file (car (find-files "." "\\.dat$"))
                           (string-append
                            out "/dlib_face_recognition_resnet_model_v1.dat"))
@@ -113,12 +94,8 @@ C++ wrapper (INIReader) used by Howdy's PAM module.")
     (description
      "Pre-trained dlib model files (face recognition resnet, MMOD face
 detector, 5-point shape predictor) that Howdy loads at runtime.")
-    ;; The models are distributed under the dlib license terms.
-    (license license:boost1.0)))
 
-;;; ---------------------------------------------------------------------------
-;;; howdy
-;;; ---------------------------------------------------------------------------
+    (license license:boost1.0)))
 
 (define-public howdy
   (package
@@ -136,13 +113,7 @@ detector, 5-point shape predictor) that Howdy loads at runtime.")
     (arguments
      (list #:tests? #f
            #:configure-flags
-           ;; Bake the real runtime locations into the package:
-           ;; config and face models live in /etc/howdy (writable, root
-           ;; owned), and the interpreter is the PYTHONPATH wrapper
-           ;; created by the create-python-wrapper phase below, so the
-           ;; PAM module can import dlib/numpy/cv2 even as root.
-           ;; install_config is off because meson would otherwise try
-           ;; to write config.ini into /etc/howdy during the build.
+
            #~(list (string-append "-Dpython_path=" #$output
                                   "/lib/howdy/howdy-python")
                    "-Dconfig_dir=/etc/howdy"
@@ -150,15 +121,11 @@ detector, 5-point shape predictor) that Howdy loads at runtime.")
                    "-Dinstall_config=false")
            #:phases
            #~(modify-phases %standard-phases
-               ;; The tarball ships the meson project in the howdy/
-               ;; subdirectory (next to howdy-gtk/).
+
                (add-before 'configure 'chdir-to-project
                  (lambda _
                    (chdir "howdy")))
-               ;; Meson installs only helper files into the dlib data
-               ;; dir; copy the actual model files from howdy-dlib-data.
-               ;; (Pointing -Ddlib_data_dir at the input instead makes
-               ;; meson try to install into the read-only store path.)
+
                (add-after 'install 'install-dlib-models
                  (lambda* (#:key inputs outputs #:allow-other-keys)
                    (let ((models (string-append
@@ -173,11 +140,7 @@ detector, 5-point shape predictor) that Howdy loads at runtime.")
                                '("dlib_face_recognition_resnet_model_v1.dat"
                                  "mmod_human_face_detector.dat"
                                  "shape_predictor_5_face_landmarks.dat")))))
-               ;; A tiny interpreter wrapper that carries the site
-               ;; packages of the inputs on PYTHONPATH.  It must exist
-               ;; before configure: meson executes the interpreter
-               ;; named by python_path to probe it, so the wrapper is
-               ;; written straight into the (future) output tree first.
+
                (add-before 'configure 'create-python-wrapper
                  (lambda* (#:key inputs outputs #:allow-other-keys)
                    (let* ((out (assoc-ref outputs "out"))
@@ -193,9 +156,7 @@ detector, 5-point shape predictor) that Howdy loads at runtime.")
                      (mkdir-p (dirname wrapper))
                      (call-with-output-file wrapper
                        (lambda (port)
-                         ;; The shebang must name a store shell: the
-                         ;; build environment has no /bin/sh, and meson
-                         ;; probes this interpreter during configure.
+
                          (format port "#!~a/bin/sh~%"
                                  (assoc-ref inputs "bash-minimal"))
                          (format port "PYTHONPATH=\"~a${PYTHONPATH:+:$PYTHONPATH}\"~%"
@@ -206,10 +167,7 @@ detector, 5-point shape predictor) that Howdy loads at runtime.")
                      (chmod wrapper #o555)))))))
     (native-inputs
      (list pkg-config gettext-minimal bash-minimal))
-    ;; python-dlib, python-numpy and opencv are plain inputs, not
-    ;; propagated ones: the create-python-wrapper phase bakes their
-    ;; store paths into the wrapper's PYTHONPATH, so profiles do not
-    ;; need to pull them in.
+
     (inputs
      (list python
            python-dlib

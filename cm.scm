@@ -43,12 +43,10 @@
     (arguments (list #:tests? #f
 		     #:parallel-build? #f
 		     #:phases #~(modify-phases %standard-phases
-;					       (with-directory-excursion "sndlib" configure)
 					       (add-before 'patch-source-shebangs 'sh-to-bash
 					       		(lambda* (#:key inputs outputs #:allow-other-keys) (invoke "sed" "-e" (string-append "s#/bin/sh#" #$bash "/bin/bash#g") "-i" "sndlib/configure")))
 					       (replace 'configure 
 							(lambda* (#:key build inputs outputs #:allow-other-keys)
-;							  (copy-recursively (string-append #$config "/bin/") "./sndlib")
 							  (with-directory-excursion
 							   "sndlib"
 							   (invoke "./configure"
@@ -56,9 +54,7 @@
 								   (string-append "--build=" build)))))
 					       (add-before 'build 'premake
 							   (lambda* (#:key inputs outputs #:allow-other-keys)
-					;						     (copy-recursively #$JUCE "juce")
 							     (invoke "premake4")
-							     ;; (invoke "sed" "-e" "s/premake/premake4/g" "-i" "./sndlib/config.sub")
 							     
 							     (invoke "sed" "-e" "s/-lsndlib/sndlib\\/libsndlib.a/g" "-i" "Grace.make")
 							     ))
@@ -92,12 +88,10 @@
     (arguments (list #:tests? #f
 		     #:parallel-build? #f
 		     #:phases #~(modify-phases %standard-phases
-;					       (with-directory-excursion "sndlib" configure)
 					       (add-before 'patch-source-shebangs 'sh-to-bash
 					       		(lambda* (#:key inputs outputs #:allow-other-keys) (invoke "sed" "-e" (string-append "s#/bin/sh#" #$bash "/bin/bash#g") "-i" "sndlib/configure")))
 					       (replace 'configure 
 							(lambda* (#:key build inputs outputs #:allow-other-keys)
-;							  (copy-recursively (string-append #$config "/bin/") "./sndlib")
 							  (with-directory-excursion
 							   "sndlib"
 							   (invoke "./configure"
@@ -105,9 +99,7 @@
 								   (string-append "--build=" build)))))
 					       (add-before 'build 'premake
 							   (lambda* (#:key inputs outputs #:allow-other-keys)
-					;						     (copy-recursively #$JUCE "juce")
 							     (invoke "premake4")
-							     ;; (invoke "sed" "-e" "s/premake/premake4/g" "-i" "./sndlib/config.sub")
 							     
 							     (invoke "sed" "-e" "s/-lsndlib/sndlib\\/libsndlib.a/g" "-i" "Grace.make")
 							     ))
@@ -124,23 +116,3 @@
     (home-page "https://sourceforge.net/projects/commonmusic/")
     (license license:gpl2)))
 
-;; (define-public JUCE
-;;   (package
-;;     (name "JUCE")
-;;     (version "7.0.9")
-;;     (source (origin (method git-fetch)
-;; 		    (uri (git-reference (url "https://github.com/juce-framework/JUCE")
-;; 					(commit version)))
-
-;; 		    (sha256 (base32 "0s6qkklrmw52nz5l6fzab8kyb4vpmfx4hv47pyd06fpxy560viwk"))))
-;;     (build-system copy-build-system)
-;; ;    (native-inputs (list pkg-config))
-;; ;    (inputs (list alsa-lib libxext libxt freetype libxinerama libsamplerate gtk+))
-;; ;    (arguments `(#:tests? #f))
-;;     ;; (arguments `(#:phases (modify-phases %standard-phases
-;;     ;; 					 (delete 'configure)
-;;     ;; 					 (add-before 'build 'premake (lambda _ (invoke "premake4"))))))
-;;     (synopsis "Graphical Realtime Algorithmic Composition Environment")
-;;     (description "JUCE is an open-source cross-platform C++ application framework for creating high quality desktop and mobile applications, including VST, VST3, AU, AUv3, AAX and LV2 audio plug-ins and plug-in hosts. JUCE can be easily integrated with existing projects via CMake, or can be used as a project generation tool via the Projucer, which supports exporting projects for Xcode (macOS and iOS), Visual Studio, Android Studio, Code::Blocks and Linux Makefiles as well as containing a source code editor.")
-;;     (home-page "https://github.com/juce-framework/JUCE/")
-;;     (license license:expat)))
